@@ -1,0 +1,849 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dot Dodge</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; background: #0d1017; overflow: hidden;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas {
+    background: #141925; border: 2px solid #2a3245; border-radius: 8px;
+    width: min(100vw, 150vh); height: auto; aspect-ratio: 3 / 2;
+    touch-action: none; outline: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" width="900" height="600" tabindex="0"></canvas>
+<script>
+"use strict";
+// =====================================================
+//  DOT DODGE  -  levels, abilities, 1-2 player co-op
+// =====================================================
+const W = 900, H = 600;
+const CFG = {
+  player: { radius: 10, maxSpeed: 300, accel: 2400, friction: 2000, lives: 3 },
+  dash:   { speed: 780, duration: 0.15, cooldown: 1.1 },
+  pulse:  { radius: 170, cooldown: 9 },
+  shield: { duration: 6, life: 9 },
+  boost:  { duration: 5, mult: 1.5 },
+  slow:   { duration: 4, factor: 0.4 },
+  magnet: { duration: 6, pull: 200 },
+  graze:  { distance: 14, points: 3 },
+  hitInvuln: 1.8,
+};
+const COLOR = {
+  p1: '#4dd2ff', p2: '#7dff8a',
+  shield: '#ffd84d', slow: '#9d8cff', bomb: '#e6e6e6',
+  boost: '#ff9f43', heart: '#ff6b81', magnet: '#4dffd2',
+  block: '#ff5470', dart: '#ff9a3c', big: '#d63c5e', homer: '#ff66c4',
+  text: '#e8ecf3', dim: '#8a96b0', bg: '#141925',
+};
+
+// ---------- levels ----------
+const LEVELS = [
+  { name: 'Warm Up',  dur: 25, gap: 0.85, spd: 1.00, types: [['block', 1]] },
+  { name: 'Darts',    dur: 30, gap: 0.80, spd: 1.00, types: [['block', 10], ['dart', 5]] },
+  { name: 'Heavy',    dur: 30, gap: 0.75, spd: 1.05, types: [['block', 10], ['dart', 4], ['big', 3]] },
+  { name: 'Seekers',  dur: 35, gap: 0.70, spd: 1.10, types: [['block', 10], ['dart', 4], ['big', 2], ['homer', 4]] },
+  { name: 'The Wall', dur: 35, gap: 0.65, spd: 1.15, types: [['block', 8], ['dart', 4], ['homer', 3]], walls: true },
+  { name: 'Storm',    dur: 40, gap: 0.50, spd: 1.25, types: [['block', 8], ['dart', 5], ['big', 3], ['homer', 4]], walls: true },
+];
+function levelDef(n) {
+  if (n <= LEVELS.length) return LEVELS[n - 1];
+  const b = LEVELS[LEVELS.length - 1], x = n - LEVELS.length;
+  return { name: 'Endless ' + x, dur: 40, gap: Math.max(0.22, b.gap - 0.03 * x),
+           spd: b.spd + 0.05 * x, types: b.types, walls: true };
+}
+const UNLOCKS = {
+  2: 'New ability: PULSE - blast obstacles away (E, or / for P2)',
+  3: 'Bombs can now appear',
+  5: 'Walls incoming - find the gap!',
+};
+
+// ---------- helpers ----------
+const rand    = (a, b) => a + Math.random() * (b - a);
+const clamp   = (v, a, b) => Math.max(a, Math.min(b, v));
+const dist    = (ax, ay, bx, by) => Math.hypot(ax - bx, ay - by);
+const wrapAng = a => Math.atan2(Math.sin(a), Math.cos(a));
+function roundRect(c, x, y, w, h, r) {
+  c.beginPath();
+  c.moveTo(x + r, y);
+  c.arcTo(x + w, y, x + w, y + h, r);
+  c.arcTo(x + w, y + h, x, y + h, r);
+  c.arcTo(x, y + h, x, y, r);
+  c.arcTo(x, y, x + w, y, r);
+  c.closePath();
+}
+function edgePoint(margin) {
+  const side = Math.floor(Math.random() * 4);
+  if (side === 0) return { x: -margin,    y: rand(0, H) };
+  if (side === 1) return { x: W + margin, y: rand(0, H) };
+  if (side === 2) return { x: rand(0, W), y: -margin };
+  return                 { x: rand(0, W), y: H + margin };
+}
+
+// ---------- state ----------
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+cv.focus();
+
+const G = {
+  state: 'menu',            // menu | playing | paused | intermission | over
+  mode: 1,                  // 1 or 2 players
+  time: 0, score: 0, best: 0, level: 1, levelT: 0,
+  spawnT: 0, pickupT: 0, wallT: 0, slowT: 0, magnetT: 0, shake: 0,
+  combo: 0, comboT: 0, overT: 0, interT: 0, bonus: 0,
+  grazes: 0, newBest: false, banner: null,
+  players: [], obstacles: [], pickups: [], particles: [],
+  popups: [], warnings: [], rings: [],
+};
+const bestKey = () => 'dotdodge-best-' + G.mode;
+function loadBest() {
+  try { return parseInt(localStorage.getItem(bestKey()) || '0', 10) || 0; } catch (e) { return 0; }
+}
+
+const stars = [];
+for (let i = 0; i < 70; i++) stars.push({ x: rand(0, W), y: rand(0, H), z: rand(0.2, 1) });
+
+function newPlayer(i, n) {
+  return {
+    id: i, color: i === 0 ? COLOR.p1 : COLOR.p2,
+    x: n === 1 ? W / 2 : W / 2 + (i ? 90 : -90), y: H / 2,
+    vx: 0, vy: 0, r: CFG.player.radius, fx: 1, fy: 0,
+    lives: CFG.player.lives, alive: true, inv: 0,
+    shield: 0, boost: 0, dashT: 0, dashCd: 0, pulseCd: 0,
+    smashes: 0, trail: [],
+  };
+}
+
+function startGame() {
+  Object.assign(G, {
+    state: 'playing', time: 0, score: 0, level: 1, levelT: 0,
+    spawnT: 0.8, pickupT: 4, wallT: 8, slowT: 0, magnetT: 0, shake: 0,
+    combo: 0, comboT: 0, overT: 0, interT: 0, bonus: 0, grazes: 0, newBest: false,
+    obstacles: [], pickups: [], particles: [], popups: [], warnings: [], rings: [],
+  });
+  G.players = [];
+  for (let i = 0; i < G.mode; i++) G.players.push(newPlayer(i, G.mode));
+  G.best = loadBest();
+  G.banner = { text: 'Level 1: ' + levelDef(1).name, t: 2 };
+  steer = null; steerId = null;
+}
+
+function gameOver() {
+  for (const p of G.players) burst(p.x, p.y, p.color, 30, 260);
+  G.shake = 14;
+  G.state = 'over';
+  G.overT = 0;
+  const final = Math.floor(G.score);
+  if (final > G.best) {
+    G.best = final; G.newBest = true;
+    try { localStorage.setItem(bestKey(), String(final)); } catch (e) {}
+  }
+}
+
+const aliveList = () => G.players.filter(p => p.alive);
+function nearest(x, y) {
+  let best = null, bd = 1e9;
+  for (const p of aliveList()) {
+    const d = dist(x, y, p.x, p.y);
+    if (d < bd) { bd = d; best = p; }
+  }
+  return best;
+}
+function randomAlive() {
+  const a = aliveList();
+  return a.length ? a[Math.floor(Math.random() * a.length)] : null;
+}
+
+// ---------- input ----------
+const held = new Set();
+const CTRL = [
+  { up: ['w'], down: ['s'], left: ['a'], right: ['d'],
+    dash: ['Space', 'ShiftLeft'], pulse: ['KeyE'] },
+  { up: ['arrowup'], down: ['arrowdown'], left: ['arrowleft'], right: ['arrowright'],
+    dash: ['Enter', 'ShiftRight'], pulse: ['Slash'] },
+];
+const SOLO = {};
+for (const k in CTRL[0]) SOLO[k] = CTRL[0][k].concat(CTRL[1][k]);
+const keysFor = i => (G.mode === 1 ? SOLO : CTRL[i]);
+const anyDown = list => list.some(k => held.has(k));
+
+function skipIntermission() { if (G.interT > 0.8) nextLevel(); }
+
+window.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k === ' ' || k === '/' || k.startsWith('arrow')) e.preventDefault();
+  const fresh = !held.has(e.code);
+  held.add(k); held.add(e.code);
+  if (!fresh) return;
+
+  if (G.state === 'playing') {
+    if (k === 'p' || k === 'escape') { G.state = 'paused'; return; }
+    G.players.forEach((p, i) => {
+      const c = keysFor(i);
+      if (c.dash.includes(e.code)) tryDash(p);
+      if (c.pulse.includes(e.code)) tryPulse(p);
+    });
+  } else if (G.state === 'paused') {
+    if (k === 'p' || k === 'escape' || k === ' ' || k === 'enter') G.state = 'playing';
+  } else if (G.state === 'intermission') {
+    if (k === ' ' || k === 'enter') skipIntermission();
+  } else {
+    if (G.state === 'over' && k === 'escape') { G.state = 'menu'; return; }
+    if (k === 'a' || k === 'd' || k === 'arrowleft' || k === 'arrowright') G.mode = G.mode === 1 ? 2 : 1;
+    if (!canStart()) return;
+    if (k === '1') { G.mode = 1; startGame(); }
+    else if (k === '2') { G.mode = 2; startGame(); }
+    else if (k === ' ' || k === 'enter') startGame();
+  }
+});
+window.addEventListener('keyup', e => { held.delete(e.key.toLowerCase()); held.delete(e.code); });
+window.addEventListener('blur', () => {
+  held.clear();
+  if (G.state === 'playing') G.state = 'paused';
+});
+
+function canStart() { return G.state !== 'over' || G.overT > 0.6; }
+
+// pointer / touch (1-player): drag to steer, 2nd finger left = dash, right = pulse
+let steer = null, steerId = null;
+function canvasPos(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+}
+cv.addEventListener('pointerdown', e => {
+  cv.focus();
+  const pos = canvasPos(e);
+  if (G.state === 'menu') { G.mode = pos.x < W / 2 ? 1 : 2; startGame(); return; }
+  if (G.state === 'over') { if (canStart()) startGame(); return; }
+  if (G.state === 'paused') { G.state = 'playing'; return; }
+  if (G.state === 'intermission') { skipIntermission(); return; }
+  if (G.mode !== 1) return;
+  const p = G.players[0];
+  if (e.pointerType === 'mouse') { tryDash(p); return; }
+  if (steerId === null) { steerId = e.pointerId; steer = pos; }
+  else if (pos.x > W / 2) tryPulse(p);
+  else tryDash(p);
+});
+cv.addEventListener('pointermove', e => { if (e.pointerId === steerId) steer = canvasPos(e); });
+function releasePointer(e) { if (e.pointerId === steerId) { steerId = null; steer = null; } }
+window.addEventListener('pointerup', releasePointer);
+window.addEventListener('pointercancel', releasePointer);
+
+// ---------- effects ----------
+function burst(x, y, color, n, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, Math.PI * 2), s = rand(40, speed || 240);
+    G.particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+      life: rand(0.3, 0.9), max: 0.9, color, size: rand(2, 4.5) });
+  }
+}
+function popup(x, y, text, color) {
+  G.popups.push({ x, y, text, color: color || COLOR.text, life: 0.9 });
+}
+
+// ---------- obstacles ----------
+function pickType() {
+  const table = levelDef(G.level).types;
+  let roll = Math.random() * table.reduce((s, r) => s + r[1], 0);
+  for (const [name, weight] of table) {
+    roll -= weight;
+    if (roll <= 0) return name;
+  }
+  return 'block';
+}
+
+function makeObstacle(type, x, y, spread) {
+  const spd = levelDef(G.level).spd;
+  const t = randomAlive() || { x: W / 2, y: H / 2 };
+  const o = { type, x, y, vx: 0, vy: 0, size: 24, hit: 12, rot: rand(0, 6),
+              spin: rand(-3, 3), age: 0, grazed: false, dead: false };
+  let speed = rand(130, 220) * spd;
+  if (type === 'dart')  { o.size = 38; o.hit = 9; o.spin = 0; speed = 430 * spd; }
+  if (type === 'big')   { o.size = rand(58, 78); o.hit = o.size * 0.5; speed = rand(70, 110) * spd; }
+  if (type === 'homer') { o.size = 22; o.hit = 11; o.spin = 0; speed = 150 * spd; o.life = 7; }
+  if (type === 'block') { o.size = rand(16, 34); o.hit = o.size * 0.5; }
+  const a = Math.atan2(t.y - y, t.x - x) + rand(-spread, spread);
+  o.vx = Math.cos(a) * speed;
+  o.vy = Math.sin(a) * speed;
+  o.speed = speed;
+  G.obstacles.push(o);
+  return o;
+}
+
+function queueSpawn() {
+  const type = pickType();
+  if (type === 'dart') {
+    const e = edgePoint(30);
+    G.warnings.push({ x: clamp(e.x, 14, W - 14), y: clamp(e.y, 14, H - 14), sx: e.x, sy: e.y, t: 0.7 });
+  } else {
+    const e = edgePoint(40);
+    makeObstacle(type, e.x, e.y, type === 'big' ? 0.3 : 0.5);
+  }
+}
+
+// a line of blocks sweeping across the arena with one gap to slip through
+function spawnWall() {
+  const def = levelDef(G.level);
+  const horiz = Math.random() < 0.5, dir = Math.random() < 0.5 ? 1 : -1;
+  const span = horiz ? H : W, gap = 140, gapPos = rand(60, span - 60 - gap);
+  const speed = 130 * def.spd;
+  for (let pos = 20; pos < span; pos += 38) {
+    if (pos > gapPos && pos < gapPos + gap) continue;
+    const x = horiz ? (dir > 0 ? -30 : W + 30) : pos;
+    const y = horiz ? pos : (dir > 0 ? -30 : H + 30);
+    const o = makeObstacle('block', x, y, 0);
+    o.size = 30; o.hit = 15; o.spin = 0; o.rot = 0;
+    o.vx = horiz ? dir * speed : 0;
+    o.vy = horiz ? 0 : dir * speed;
+  }
+  popup(W / 2, 90, 'WALL!', COLOR.dart);
+}
+
+// ---------- pickups ----------
+function spawnPickup() {
+  const hurt = G.players.some(p => !p.alive || p.lives < CFG.player.lives);
+  const kinds = [['shield', 6], ['slow', 3], ['boost', 3], ['magnet', 2]];
+  if (G.level >= 3) kinds.push(['bomb', 2]);
+  if (hurt) kinds.push(['heart', 4]);
+  let roll = Math.random() * kinds.reduce((s, k) => s + k[1], 0), kind = 'shield';
+  for (const [name, weight] of kinds) {
+    roll -= weight;
+    if (roll <= 0) { kind = name; break; }
+  }
+  const ref = aliveList()[0] || { x: W / 2, y: H / 2 };
+  let x, y, tries = 0;
+  do {
+    x = rand(60, W - 60); y = rand(60, H - 60); tries++;
+  } while (dist(x, y, ref.x, ref.y) < 120 && tries < 20);
+  G.pickups.push({ kind, x, y, r: 13, life: CFG.shield.life, t: 0 });
+}
+
+function collect(pk, p) {
+  burst(pk.x, pk.y, COLOR[pk.kind], 20);
+  const say = (t) => popup(pk.x, pk.y - 18, t, COLOR[pk.kind]);
+  if (pk.kind === 'shield') { p.shield = CFG.shield.duration; say('Shield!'); }
+  else if (pk.kind === 'boost') { p.boost = CFG.boost.duration; say('Boost!'); }
+  else if (pk.kind === 'slow') { G.slowT = CFG.slow.duration; say('Slow time'); }
+  else if (pk.kind === 'magnet') { G.magnetT = CFG.magnet.duration; say('Magnet'); }
+  else if (pk.kind === 'heart') {
+    const down = G.players.find(q => !q.alive);
+    if (down) {
+      Object.assign(down, { alive: true, lives: 2, inv: 2.5, x: pk.x, y: pk.y, vx: 0, vy: 0 });
+      say('Revived!');
+    } else if (p.lives < CFG.player.lives) { p.lives++; say('+1 life'); }
+    else { G.score += 50; say('+50'); }
+  } else if (pk.kind === 'bomb') {
+    let n = 0;
+    for (const o of G.obstacles) { burst(o.x, o.y, COLOR[o.type] || COLOR.block, 10); o.dead = true; n++; }
+    G.warnings = [];
+    G.score += n * 10; G.shake = 10;
+    say('Clear! +' + n * 10);
+  }
+}
+
+// ---------- abilities ----------
+function tryDash(p) {
+  if (!p || !p.alive || p.dashCd > 0 || G.state !== 'playing') return;
+  p.dashT = CFG.dash.duration;
+  p.dashCd = CFG.dash.cooldown;
+  burst(p.x, p.y, p.color, 10, 120);
+}
+
+function tryPulse(p) {
+  if (!p || !p.alive || G.state !== 'playing' || G.level < 2 || p.pulseCd > 0) return;
+  p.pulseCd = CFG.pulse.cooldown;
+  G.rings.push({ x: p.x, y: p.y, r: 10, max: CFG.pulse.radius, color: p.color });
+  G.shake = Math.max(G.shake, 5);
+  for (const o of G.obstacles) {
+    if (dist(o.x, o.y, p.x, p.y) > CFG.pulse.radius + o.hit) continue;
+    if (o.type === 'big') {
+      const a = Math.atan2(o.y - p.y, o.x - p.x);
+      o.vx = Math.cos(a) * 280; o.vy = Math.sin(a) * 280;
+    } else {
+      o.dead = true; G.score += 10;
+      burst(o.x, o.y, COLOR[o.type] || COLOR.block, 8);
+    }
+  }
+}
+
+// ---------- player update ----------
+function readInput(p) {
+  const c = keysFor(p.id);
+  let ix = (anyDown(c.right) ? 1 : 0) - (anyDown(c.left) ? 1 : 0);
+  let iy = (anyDown(c.down) ? 1 : 0) - (anyDown(c.up) ? 1 : 0);
+  if (!ix && !iy && steer && G.mode === 1) {
+    const dx = steer.x - p.x, dy = steer.y - p.y, d = Math.hypot(dx, dy);
+    if (d > 8) { ix = dx / d; iy = dy / d; }
+  }
+  const len = Math.hypot(ix, iy);
+  if (len > 1) { ix /= len; iy /= len; }
+  return { ix, iy };
+}
+
+function updatePlayer(p, dt) {
+  if (!p.alive) return;
+  const { ix, iy } = readInput(p);
+  if (ix || iy) { const l = Math.hypot(ix, iy); p.fx = ix / l; p.fy = iy / l; }
+  if (p.dashT > 0) {
+    p.dashT -= dt;
+    p.vx = p.fx * CFG.dash.speed; p.vy = p.fy * CFG.dash.speed;
+  } else {
+    const c = CFG.player, m = p.boost > 0 ? CFG.boost.mult : 1;
+    const approach = (v, target, rate) =>
+      v < target ? Math.min(v + rate * dt, target) : Math.max(v - rate * dt, target);
+    p.vx = approach(p.vx, ix * c.maxSpeed * m, ix ? c.accel : c.friction);
+    p.vy = approach(p.vy, iy * c.maxSpeed * m, iy ? c.accel : c.friction);
+  }
+  p.x = clamp(p.x + p.vx * dt, p.r, W - p.r);
+  p.y = clamp(p.y + p.vy * dt, p.r, H - p.r);
+  for (const k of ['dashCd', 'pulseCd', 'shield', 'boost', 'inv']) if (p[k] > 0) p[k] -= dt;
+  p.trail.push({ x: p.x, y: p.y });
+  if (p.trail.length > 12) p.trail.shift();
+}
+
+function hurt(p, o) {
+  o.dead = true;
+  p.lives--; p.inv = CFG.hitInvuln;
+  G.shake = 10; G.combo = 0;
+  burst(p.x, p.y, p.color, p.lives > 0 ? 20 : 45, 260);
+  popup(p.x, p.y - 18, p.lives > 0 ? 'Ouch!' : 'Down!', COLOR.block);
+  if (p.lives <= 0) {
+    p.alive = false;
+    if (!aliveList().length) gameOver();
+  }
+}
+
+function smash(o, p) {
+  o.dead = true; p.smashes++;
+  G.combo = G.comboT > 0 ? G.combo + 1 : 1;
+  G.comboT = 1.5;
+  const pts = 25 * G.combo;
+  G.score += pts;
+  G.shake = Math.max(G.shake, 4);
+  burst(o.x, o.y, COLOR[o.type] || COLOR.block, 14);
+  popup(o.x, o.y - 10, G.combo > 1 ? '+' + pts + '  x' + G.combo : '+' + pts, COLOR.shield);
+}
+
+// ---------- world update ----------
+function updateObstacles(dt) {
+  const odt = dt * (G.slowT > 0 ? CFG.slow.factor : 1);
+  for (const o of G.obstacles) {
+    if (o.dead) continue;
+    o.age += odt;
+    o.rot += o.spin * odt;
+    if (o.type === 'homer') {
+      const t = nearest(o.x, o.y);
+      if (t) {
+        const cur = Math.atan2(o.vy, o.vx);
+        const turn = clamp(wrapAng(Math.atan2(t.y - o.y, t.x - o.x) - cur), -1.6 * odt, 1.6 * odt);
+        o.vx = Math.cos(cur + turn) * o.speed;
+        o.vy = Math.sin(cur + turn) * o.speed;
+      }
+      if (o.age > o.life) { o.dead = true; burst(o.x, o.y, COLOR.homer, 10); continue; }
+    }
+    o.x += o.vx * odt;
+    o.y += o.vy * odt;
+
+    for (const p of aliveList()) {
+      const d = dist(o.x, o.y, p.x, p.y);
+      if (d < o.hit + p.r) {
+        if (p.dashT > 0 || p.inv > 0) continue;
+        if (p.shield > 0) smash(o, p); else hurt(p, o);
+        break;
+      }
+      if (!o.grazed && d < o.hit + p.r + CFG.graze.distance) {
+        o.grazed = true; G.grazes++; G.score += CFG.graze.points;
+        popup(p.x, p.y - 16, '+' + CFG.graze.points, COLOR.dim);
+      }
+    }
+    if (G.state !== 'playing') return;
+    if (o.x < -120 || o.x > W + 120 || o.y < -120 || o.y > H + 120) o.dead = true;
+  }
+  G.obstacles = G.obstacles.filter(o => !o.dead);
+}
+
+function completeLevel() {
+  G.bonus = 100 * G.level;
+  G.score += G.bonus;
+  for (const o of G.obstacles) burst(o.x, o.y, COLOR[o.type] || COLOR.block, 6);
+  G.obstacles = []; G.warnings = []; G.slowT = 0;
+  G.state = 'intermission';
+  G.interT = 0;
+}
+
+function nextLevel() {
+  G.level++; G.levelT = 0; G.state = 'playing';
+  for (const p of G.players) {
+    if (!p.alive) Object.assign(p, { alive: true, lives: 2, inv: 2.5, x: W / 2, y: H / 2, vx: 0, vy: 0 });
+    else if (p.lives < CFG.player.lives) p.lives++;
+    p.inv = Math.max(p.inv, 1.5);
+  }
+  G.spawnT = 1; G.wallT = rand(6, 9);
+  G.banner = { text: 'Level ' + G.level + ': ' + levelDef(G.level).name, t: 2.2 };
+}
+
+function updateWorld(dt) {
+  const def = levelDef(G.level);
+  G.time += dt; G.levelT += dt;
+  G.score += dt * 10;
+  if (G.levelT >= def.dur) { completeLevel(); return; }
+
+  for (const k of ['slowT', 'comboT', 'magnetT']) if (G[k] > 0) G[k] -= dt;
+  if (G.comboT <= 0) G.combo = 0;
+  G.shake *= Math.pow(0.001, dt);
+  if (G.shake < 0.3) G.shake = 0;
+  if (G.banner) { G.banner.t -= dt; if (G.banner.t <= 0) G.banner = null; }
+
+  G.spawnT -= dt;
+  if (G.spawnT <= 0) {
+    queueSpawn();
+    G.spawnT = def.gap * (1 - 0.25 * G.levelT / def.dur) * rand(0.8, 1.2);
+  }
+  if (def.walls) {
+    G.wallT -= dt;
+    if (G.wallT <= 0) { spawnWall(); G.wallT = rand(9, 13); }
+  }
+  for (const w of G.warnings) {
+    w.t -= dt;
+    if (w.t <= 0) { makeObstacle('dart', w.sx, w.sy, 0.05); w.done = true; }
+  }
+  G.warnings = G.warnings.filter(w => !w.done);
+
+  G.pickupT -= dt;
+  if (G.pickupT <= 0) { spawnPickup(); G.pickupT = rand(5, 9); }
+  for (const pk of G.pickups) {
+    pk.life -= dt; pk.t += dt;
+    if (G.magnetT > 0) {
+      const t = nearest(pk.x, pk.y);
+      if (t) {
+        const a = Math.atan2(t.y - pk.y, t.x - pk.x);
+        pk.x += Math.cos(a) * CFG.magnet.pull * dt;
+        pk.y += Math.sin(a) * CFG.magnet.pull * dt;
+      }
+    }
+    for (const p of aliveList()) {
+      if (pk.life > 0 && dist(pk.x, pk.y, p.x, p.y) < pk.r + p.r) { collect(pk, p); pk.life = 0; }
+    }
+  }
+  G.pickups = G.pickups.filter(pk => pk.life > 0);
+}
+
+function updateFx(dt) {
+  for (const s of stars) {
+    s.x -= 14 * s.z * dt;
+    if (s.x < 0) { s.x = W; s.y = rand(0, H); }
+  }
+  for (const p of G.particles) {
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vx *= 0.98; p.vy *= 0.98; p.life -= dt;
+  }
+  G.particles = G.particles.filter(p => p.life > 0);
+  for (const pp of G.popups) { pp.y -= 30 * dt; pp.life -= dt; }
+  G.popups = G.popups.filter(pp => pp.life > 0);
+  for (const r of G.rings) r.r += 520 * dt;
+  G.rings = G.rings.filter(r => r.r < r.max);
+}
+
+function update(dt) {
+  updateFx(dt);
+  if (G.state === 'playing') {
+    for (const p of G.players) updatePlayer(p, dt);
+    updateWorld(dt);
+    if (G.state === 'playing') updateObstacles(dt);
+  } else if (G.state === 'intermission') {
+    G.interT += dt;
+    if (G.interT > 5) nextLevel();
+  } else if (G.state === 'over') {
+    G.overT += dt;
+    G.shake *= Math.pow(0.001, dt);
+  }
+}
+
+// ---------- drawing ----------
+function text(t, x, y, size, color, align, weight) {
+  ctx.fillStyle = color || COLOR.text;
+  ctx.textAlign = align || 'center';
+  ctx.font = (weight || 600) + ' ' + size + 'px system-ui, sans-serif';
+  ctx.fillText(t, x, y);
+}
+
+function drawBackground() {
+  ctx.strokeStyle = 'rgba(255,255,255,0.035)';
+  ctx.lineWidth = 1;
+  for (let x = 0; x <= W; x += 50) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = 0; y <= H; y += 50) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+  for (const s of stars) {
+    ctx.fillStyle = 'rgba(200,215,255,' + (0.15 + s.z * 0.4) + ')';
+    ctx.fillRect(s.x, s.y, 1 + s.z * 1.5, 1 + s.z * 1.5);
+  }
+  if (G.slowT > 0) { ctx.fillStyle = 'rgba(157,140,255,0.07)'; ctx.fillRect(0, 0, W, H); }
+}
+
+function drawPickup(pk) {
+  const pulse = 1 + Math.sin(pk.t * 6) * 0.12;
+  ctx.globalAlpha = pk.life < 2 && Math.sin(pk.t * 20) < 0 ? 0.3 : 1;
+  const c = COLOR[pk.kind], x = pk.x, y = pk.y;
+  ctx.strokeStyle = c; ctx.fillStyle = c + '40'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(x, y, pk.r * pulse, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  if (pk.kind === 'slow') {
+    ctx.moveTo(x, y - 7); ctx.lineTo(x, y); ctx.lineTo(x + 5, y + 3);
+  } else if (pk.kind === 'bomb') {
+    ctx.moveTo(x - 6, y); ctx.lineTo(x + 6, y); ctx.moveTo(x, y - 6); ctx.lineTo(x, y + 6);
+  } else if (pk.kind === 'boost') {
+    ctx.moveTo(x - 6, y - 5); ctx.lineTo(x, y); ctx.lineTo(x - 6, y + 5);
+    ctx.moveTo(x, y - 5); ctx.lineTo(x + 6, y); ctx.lineTo(x, y + 5);
+  } else if (pk.kind === 'magnet') {
+    ctx.arc(x, y - 1, 5, 0, Math.PI);
+  } else if (pk.kind === 'heart') {
+    ctx.fillStyle = c;
+    ctx.arc(x - 3, y - 2, 3.5, 0, Math.PI * 2); ctx.arc(x + 3, y - 2, 3.5, 0, Math.PI * 2);
+    ctx.moveTo(x - 6.5, y); ctx.lineTo(x, y + 7); ctx.lineTo(x + 6.5, y);
+    ctx.fill();
+  }
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+}
+
+function drawObstacle(o) {
+  const c = COLOR[o.type] || COLOR.block;
+  ctx.save();
+  ctx.translate(o.x, o.y);
+  ctx.fillStyle = c;
+  if (o.type === 'dart') {
+    ctx.rotate(Math.atan2(o.vy, o.vx));
+    ctx.beginPath();
+    ctx.moveTo(o.size / 2, 0); ctx.lineTo(-o.size / 2, -6); ctx.lineTo(-o.size / 2, 6);
+    ctx.closePath(); ctx.fill();
+  } else if (o.type === 'homer') {
+    ctx.beginPath(); ctx.arc(0, 0, o.size / 2, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = COLOR.bg;
+    ctx.beginPath(); ctx.arc(0, 0, o.size / 5, 0, Math.PI * 2); ctx.fill();
+  } else {
+    ctx.rotate(o.rot);
+    ctx.fillRect(-o.size / 2, -o.size / 2, o.size, o.size);
+  }
+  ctx.restore();
+}
+
+function drawWarning(w) {
+  if (Math.sin(w.t * 30) <= -0.3) return;
+  ctx.fillStyle = COLOR.dart;
+  ctx.globalAlpha = 0.9;
+  ctx.beginPath(); ctx.arc(w.x, w.y, 7, 0, Math.PI * 2); ctx.fill();
+  ctx.globalAlpha = 1;
+  text('!', w.x, w.y + 4, 11, COLOR.bg, 'center', 800);
+}
+
+function drawPlayer(p) {
+  if (!p.alive) return;
+  for (let i = 0; i < p.trail.length; i++) {
+    const t = p.trail[i];
+    ctx.globalAlpha = (i / p.trail.length) * 0.25;
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(t.x, t.y, p.r * (i / p.trail.length), 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = p.inv > 0 && Math.sin(G.time * 30) > 0 ? 0.35 : 1;
+  if (p.shield > 0) {
+    ctx.strokeStyle = COLOR.shield; ctx.lineWidth = 3;
+    if (p.shield < 1.5 && Math.sin(G.time * 25) < 0) ctx.globalAlpha *= 0.4;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r + 9, 0, Math.PI * 2); ctx.stroke();
+  }
+  ctx.fillStyle = p.dashT > 0 ? '#ffffff' : p.color;
+  ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+  ctx.globalAlpha = 1;
+  if (G.mode === 2) text('P' + (p.id + 1), p.x, p.y - p.r - 8, 11, p.color, 'center', 700);
+}
+
+function drawRing(r) {
+  ctx.globalAlpha = clamp(1 - r.r / r.max, 0, 1);
+  ctx.strokeStyle = r.color; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, Math.PI * 2); ctx.stroke();
+  ctx.globalAlpha = 1;
+}
+
+function drawBar(x, y, w, h, frac, color, label, right) {
+  ctx.fillStyle = 'rgba(255,255,255,0.08)';
+  roundRect(ctx, x, y, w, h, 4); ctx.fill();
+  ctx.fillStyle = color;
+  if (frac > 0) { roundRect(ctx, x, y, Math.max(h, w * frac), h, 4); ctx.fill(); }
+  if (right) text(label, x - 8, y + h - 1, 12, COLOR.dim, 'right', 500);
+  else text(label, x + w + 8, y + h - 1, 12, COLOR.dim, 'left', 500);
+}
+
+function drawPanel(p, right) {
+  const x = right ? W - 16 : 16, barX = right ? x - 110 : x;
+  // lives
+  for (let i = 0; i < CFG.player.lives; i++) {
+    const cx = right ? x - 6 - i * 18 : x + 6 + i * 18, cy = H - 20;
+    ctx.fillStyle = ctx.strokeStyle = p.color; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(cx, cy, 6, 0, Math.PI * 2);
+    if (i < p.lives) ctx.fill(); else ctx.stroke();
+  }
+  if (G.mode === 2) {
+    const lx = right ? x - 6 - 3 * 18 : x + 6 + 3 * 18;
+    text(p.alive ? 'P' + (p.id + 1) : 'P' + (p.id + 1) + ' down', lx, H - 15, 12, p.color, right ? 'right' : 'left', 700);
+  }
+  if (!p.alive) return;
+  let y = H - 44;
+  const bar = (frac, color, label) => { drawBar(barX, y, 110, 8, frac, color, label, right); y -= 16; };
+  bar(1 - clamp(p.dashCd / CFG.dash.cooldown, 0, 1), p.dashCd > 0 ? COLOR.dim : p.color, 'Dash');
+  if (G.level >= 2) bar(1 - clamp(p.pulseCd / CFG.pulse.cooldown, 0, 1), p.pulseCd > 0 ? COLOR.dim : p.color, 'Pulse');
+  if (p.shield > 0) bar(p.shield / CFG.shield.duration, COLOR.shield, 'Shield');
+  if (p.boost > 0) bar(p.boost / CFG.boost.duration, COLOR.boost, 'Boost');
+}
+
+function drawHUD() {
+  const def = levelDef(G.level);
+  text('Score ' + Math.floor(G.score), 16, 30, 20, COLOR.text, 'left');
+  text('Level ' + G.level + ': ' + def.name, 16, 54, 14, COLOR.dim, 'left', 500);
+  text('Best ' + G.best, W - 16, 30, 20, COLOR.dim, 'right');
+  // level progress
+  const frac = clamp(G.levelT / def.dur, 0, 1);
+  ctx.fillStyle = 'rgba(255,255,255,0.08)';
+  roundRect(ctx, W / 2 - 100, 12, 200, 6, 3); ctx.fill();
+  ctx.fillStyle = COLOR.p1;
+  if (frac > 0) { roundRect(ctx, W / 2 - 100, 12, Math.max(6, 200 * frac), 6, 3); ctx.fill(); }
+  if (G.combo > 1) text('Combo x' + G.combo, W / 2, 46, 18, COLOR.shield);
+  const status = [];
+  if (G.slowT > 0) status.push('Slow ' + G.slowT.toFixed(1));
+  if (G.magnetT > 0) status.push('Magnet ' + G.magnetT.toFixed(1));
+  if (status.length) text(status.join('   '), W / 2, 68, 13, COLOR.dim, 'center', 500);
+  G.players.forEach((p, i) => drawPanel(p, i === 1));
+}
+
+function drawBanner() {
+  if (!G.banner) return;
+  ctx.globalAlpha = clamp(G.banner.t / 0.5, 0, 1);
+  text(G.banner.text, W / 2, 120, 40, COLOR.text);
+  ctx.globalAlpha = 1;
+}
+
+function drawOverlay(a) { ctx.fillStyle = 'rgba(13,16,23,' + a + ')'; ctx.fillRect(0, 0, W, H); }
+
+function drawMenu() {
+  text('Dot Dodge', W / 2, 105, 64);
+  text('Co-op survival: dodge, dash, and clear every level', W / 2, 140, 18, COLOR.dim, 'center', 500);
+  const cards = [['1 Player', 'WASD or arrows'], ['2 Players', 'P1: WASD   P2: arrows']];
+  cards.forEach((c, i) => {
+    const x = W / 2 - 260 + i * 280, sel = G.mode === i + 1;
+    ctx.fillStyle = sel ? COLOR.p1 : 'rgba(255,255,255,0.06)';
+    roundRect(ctx, x, 165, 240, 90, 12); ctx.fill();
+    text(c[0], x + 120, 205, 26, sel ? '#0d1017' : COLOR.text);
+    text(c[1], x + 120, 233, 14, sel ? '#0d1017' : COLOR.dim, 'center', 500);
+  });
+  const rows = [
+    ['P1', 'Space / Shift = dash,   E = pulse'],
+    ['P2', 'Enter / R-Shift = dash,   / = pulse'],
+    ['Any', 'P or Esc = pause   (pulse unlocks at level 2)'],
+  ];
+  rows.forEach((r, i) => {
+    text(r[0], W / 2 - 150, 295 + i * 24, 15, COLOR.text, 'right');
+    text(r[1], W / 2 - 135, 295 + i * 24, 15, COLOR.dim, 'left', 500);
+  });
+  const legend = [['shield', 'Shield: smash through'], ['slow', 'Slow: time crawls'],
+    ['bomb', 'Bomb: clears screen'], ['boost', 'Boost: speed up'],
+    ['heart', 'Heart: life / revive'], ['magnet', 'Magnet: pulls pickups']];
+  legend.forEach((l, i) => {
+    const x = W / 2 - 250 + (i % 2) * 270, y = 395 + Math.floor(i / 2) * 32;
+    drawPickup({ kind: l[0], x: x, y: y - 5, r: 10, t: 0, life: 99 });
+    text(l[1], x + 22, y, 16, COLOR.text, 'left', 500);
+  });
+  ctx.globalAlpha = 0.75 + Math.sin(performance.now() / 300) * 0.25;
+  ctx.fillStyle = COLOR.p1;
+  roundRect(ctx, W / 2 - 170, 505, 340, 54, 12); ctx.fill();
+  ctx.globalAlpha = 1;
+  text('Click a mode, or press 1 / 2', W / 2, 539, 21, '#0d1017');
+}
+
+function drawPause() {
+  drawOverlay(0.65);
+  text('Paused', W / 2, H / 2 - 10, 52);
+  text('Press P, Space, or click to resume', W / 2, H / 2 + 34, 20, COLOR.dim, 'center', 500);
+}
+
+function drawIntermission() {
+  drawOverlay(0.7);
+  text('Level ' + G.level + ' complete!', W / 2, 170, 48);
+  text('Bonus +' + G.bonus, W / 2, 215, 24, COLOR.shield);
+  const next = G.level + 1, nd = levelDef(next);
+  text('Next: Level ' + next + ' - ' + nd.name, W / 2, 290, 26);
+  if (UNLOCKS[next]) text(UNLOCKS[next], W / 2, 330, 18, COLOR.p2, 'center', 500);
+  text('Lives restored (+1), fallen players revive', W / 2, 372, 16, COLOR.dim, 'center', 500);
+  const left = Math.max(0, 5 - G.interT);
+  text('Starting in ' + left.toFixed(0) + ' (Space to skip)', W / 2, 450, 18, COLOR.text, 'center', 500);
+}
+
+function drawGameOver() {
+  drawOverlay(0.72);
+  text('Game over', W / 2, 150, 56);
+  if (G.newBest) text('New best!', W / 2, 188, 22, COLOR.shield);
+  text(String(Math.floor(G.score)), W / 2, 262, 64);
+  const smashes = G.players.reduce((s, p) => s + p.smashes, 0);
+  const stats = [['Reached level', G.level + ' - ' + levelDef(G.level).name], ['Time', G.time.toFixed(1) + 's'],
+    ['Smashes', String(smashes)], ['Near misses', String(G.grazes)], ['Best', String(G.best)]];
+  stats.forEach((s, i) => {
+    const y = 315 + i * 28;
+    text(s[0], W / 2 - 20, y, 18, COLOR.dim, 'right', 500);
+    text(s[1], W / 2 + 20, y, 18, COLOR.text, 'left');
+  });
+  if (canStart()) {
+    text('Click or press Space to play again', W / 2, 505, 22);
+    text('Esc = back to menu', W / 2, 535, 15, COLOR.dim, 'center', 500);
+  }
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  ctx.save();
+  if (G.shake > 0) ctx.translate(rand(-G.shake, G.shake), rand(-G.shake, G.shake));
+  drawBackground();
+  if (G.state === 'menu') { ctx.restore(); drawMenu(); return; }
+
+  G.pickups.forEach(drawPickup);
+  G.warnings.forEach(drawWarning);
+  G.obstacles.forEach(drawObstacle);
+  G.rings.forEach(drawRing);
+  for (const p of G.particles) {
+    ctx.globalAlpha = clamp(p.life / p.max, 0, 1);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+  }
+  ctx.globalAlpha = 1;
+  if (G.state !== 'over') G.players.forEach(drawPlayer);
+  for (const pp of G.popups) {
+    ctx.globalAlpha = clamp(pp.life / 0.4, 0, 1);
+    text(pp.text, pp.x, pp.y, 16, pp.color);
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  drawHUD();
+  drawBanner();
+  if (G.state === 'paused') drawPause();
+  if (G.state === 'intermission') drawIntermission();
+  if (G.state === 'over') drawGameOver();
+}
+
+// ---------- loop ----------
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
